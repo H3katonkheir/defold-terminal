@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Shell** submenu in the tab's right-click menu. It lists the installed
+  shells (Windows PowerShell, PowerShell 7, Command Prompt, Git Bash and WSL
+  on Windows; `$SHELL` and `/etc/shells` elsewhere) and saves the pick as
+  `:shell-profile`.
+- Fix: the startup command now also runs when `:shell` is set in
+  `editor-terminal.edn`.
+
 ## v0.1.0 (2026-12-03)
 
 First release.

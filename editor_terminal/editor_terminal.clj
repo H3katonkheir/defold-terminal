@@ -95,7 +95,7 @@
                [javafx.beans.value ChangeListener]
                [javafx.event EventHandler]
                [javafx.scene Node Scene]
-               [javafx.scene.control ButtonType ContextMenu Label MenuItem SeparatorMenuItem Tab TabPane TextInputDialog]
+               [javafx.scene.control ButtonType ContextMenu Label Menu MenuItem RadioMenuItem SeparatorMenuItem Tab TabPane TextInputDialog ToggleGroup]
                [javafx.scene.input MouseButton MouseEvent]
                [javafx.scene.text Font]))
 
@@ -126,19 +126,150 @@
       (io/make-parents settings-file)
       (spit settings-file (pr-str settings)))
 
+    ;; endregion
+
+    ;; region shells
+
+    ;; A shell profile: {:id "...", :name "Menu label", :args [exe & args], :env {...}}.
+
+    (defn- existing
+      "The first of the paths (strings or Files, nil allowed) that is a file."
+      ^File [& paths]
+      (some #(when % (let [f (io/file %)] (when (.isFile f) f))) paths))
+
+    (defn- on-path ^File [^String exe]
+      (->> (string/split (or (System/getenv "PATH") "") (re-pattern (java.util.regex.Pattern/quote File/pathSeparator)))
+           (remove string/blank?)
+           (some #(existing (io/file % exe)))))
+
+    (defn- exe-kind
+      "How a shell takes a startup command, from its executable's file name."
+      [^String exe]
+      (case (-> (.getName (io/file exe)) .toLowerCase (string/replace #"\.exe$" ""))
+        ("powershell" "pwsh") :powershell
+        "cmd" :cmd
+        "wsl" :wsl
+        "fish" :fish
+        :posix))
+
+    (defn- git-bash
+      "Git for Windows' bash.exe. Not the bash.exe on PATH: System32\\bash.exe is WSL."
+      ^File []
+      (let [git (on-path "git.exe")
+            env-dir #(some-> (System/getenv %) (io/file "Git"))]
+        ;; git.exe is in <Git>\cmd or <Git>\mingw64\bin.
+        (some #(some-> % (io/file "bin" "bash.exe") existing)
+              [(some-> git .getParentFile .getParentFile)
+               (some-> git .getParentFile .getParentFile .getParentFile)
+               (env-dir "ProgramFiles")
+               (env-dir "ProgramW6432")
+               (some-> (System/getenv "LOCALAPPDATA") (io/file "Programs" "Git"))])))
+
+    (defn- wsl-distro?
+      "True when WSL has a Linux distribution installed. wsl.exe exists without one."
+      [^File wsl]
+      (try
+        (let [p (.start (doto (ProcessBuilder. ^java.util.List [(.getPath wsl) "--list" "--quiet"])
+                          (.redirectErrorStream true)))]
+          (.close (.getOutputStream p))
+          (if (.waitFor p 5 TimeUnit/SECONDS)
+            (and (zero? (.exitValue p))
+                 (pos? (alength (.readAllBytes (.getInputStream p)))))
+            (do (.destroyForcibly p) false)))
+        (catch Throwable _ false)))
+
+    (defn- windows-shells []
+      (let [sys32 (io/file (or (System/getenv "SystemRoot") "C:\\Windows") "System32")
+            wsl (existing (io/file sys32 "wsl.exe"))
+            profile (fn [id name ^File f & args]
+                      (when f {:id id :name name :args (into [(.getPath f)] args)}))]
+        (filterv some?
+                 [(profile "powershell" "Windows PowerShell"
+                           (or (on-path "powershell.exe") (existing (io/file sys32 "WindowsPowerShell" "v1.0" "powershell.exe")))
+                           "-NoLogo")
+                  (profile "pwsh" "PowerShell"
+                           (or (on-path "pwsh.exe") (some-> (System/getenv "ProgramFiles") (io/file "PowerShell" "7" "pwsh.exe") existing))
+                           "-NoLogo")
+                  (profile "cmd" "Command Prompt" (or (existing (System/getenv "ComSpec")) (existing (io/file sys32 "cmd.exe"))))
+                  ;; CHERE_INVOKING: a login shell stays in the project folder instead of going to $HOME.
+                  (some-> (profile "git-bash" "Git Bash" (git-bash) "-l")
+                          (assoc :env {"CHERE_INVOKING" "1"}))
+                  (when (and wsl (wsl-distro? wsl))
+                    (profile "wsl" "WSL" wsl))])))
+
+    (defn- unix-shells
+      "$SHELL first, then the other shells in /etc/shells that exist."
+      []
+      (let [listed (try
+                     (->> (string/split-lines (slurp "/etc/shells"))
+                          (map string/trim)
+                          (remove #(or (string/blank? %) (string/starts-with? % "#"))))
+                     (catch Throwable _ []))
+            files (->> (cons (or (System/getenv "SHELL") "/bin/bash") listed)
+                       (keep existing)
+                       ;; /bin/bash and /usr/bin/bash are often the same file.
+                       (reduce (fn [acc ^File f]
+                                 (let [canonical (.getCanonicalPath f)]
+                                   (if (some #(= canonical (first %)) acc) acc (conj acc [canonical f]))))
+                               [])
+                       (mapv second))
+            names (frequencies (map #(.getName ^File %) files))]
+        (mapv (fn [^File f]
+                (let [name (.getName f)]
+                  {:id (.getPath f)
+                   :name (if (< 1 (names name)) (str name " (" (.getPath f) ")") name)
+                   :args [(.getPath f) "-l"]}))
+              files)))
+
+    (defn- detect-shells
+      "Installed shells, the default first."
+      []
+      (try
+        (if windows? (windows-shells) (unix-shells))
+        (catch Throwable e
+          (.printStackTrace e)
+          [])))
+
+    ;; Detected once per plugin load, in the background: the WSL check starts a process.
+    (def detected-shells (future (detect-shells)))
+
+    (defn- shells []
+      (deref detected-shells 10000 []))
+
+    (defn- custom-shell
+      "The :shell vector from the settings file, if any."
+      [{:keys [shell]}]
+      (when (seq shell)
+        {:id "custom" :name (str "Custom (" (first shell) ")") :args (mapv str shell)}))
+
+    (defn- current-shell
+      "The shell picked in the Shell menu, else :shell from the settings file,
+      else the default (PowerShell on Windows, $SHELL elsewhere)."
+      [{:keys [shell-profile] :as settings}]
+      (or (when (contains? #{nil "custom"} shell-profile) (custom-shell settings))
+          ;; Only a picked shell waits for detection, so the default starts at once.
+          (when shell-profile (some #(when (= shell-profile (:id %)) %) (shells)))
+          (if windows?
+            {:id "powershell" :name "Windows PowerShell" :args ["powershell.exe" "-NoLogo"]}
+            (or (first (unix-shells))
+                {:id "/bin/sh" :name "sh" :args ["/bin/sh" "-l"]}))))
+
     (defn- command
-      "Process to start. :shell (vector) overrides the default shell; a
-      non-blank :startup-command runs inside it and the shell stays open after."
-      [{:keys [shell startup-command]}]
-      (let [startup (some-> startup-command string/trim not-empty)]
-        (cond
-          (seq shell) (vec shell)
-          windows? (cond-> ["powershell.exe" "-NoLogo"]
-                     startup (into ["-NoExit" "-Command" startup]))
-          :else (let [sh (or (System/getenv "SHELL") "/bin/bash")]
-                  (if startup
-                    [sh "-l" "-i" "-c" (str startup "; exec " sh " -l")]
-                    [sh "-l"])))))
+      "Process to start for a shell profile. A non-blank startup command runs
+      inside the shell, and the shell stays open after it exits."
+      [{:keys [args]} startup-command]
+      (let [startup (some-> startup-command string/trim not-empty)
+            exe (first args)]
+        (if-not startup
+          args
+          (case (exe-kind exe)
+            :powershell (into args ["-NoExit" "-Command" startup])
+            :cmd (into args ["/K" startup])
+            :fish (into args ["-C" startup])
+            :wsl (into args ["-e" "sh" "-lic" (str startup "; exec \"${SHELL:-sh}\" -l")])
+            ;; $0 is the exe argument after the script. $BASH, when set, is the
+            ;; same shell as a POSIX path (Git Bash's $0 is a Windows path).
+            :posix (into args ["-i" "-c" (str startup "; exec \"${BASH:-$0}\" -l") exe])))))
 
     ;; endregion
 
@@ -149,10 +280,11 @@
       (doto (Thread. ^Runnable (fn [] (run! #(.close ^TerminalView %) @open-views)))
         (->> (.addShutdownHook (Runtime/getRuntime)))))
 
-    (defn- pty-terminal ^Terminal [^String cwd command columns rows]
+    (defn- pty-terminal ^Terminal [^String cwd command extra-env columns rows]
       (let [env (doto (HashMap. (System/getenv))
                   (.put "TERM" "xterm-256color")
-                  (.put "COLORTERM" "truecolor"))
+                  (.put "COLORTERM" "truecolor")
+                  (.putAll (or extra-env {})))
             ^PtyProcess process (-> (PtyProcessBuilder.)
                                     (.setCommand ^"[Ljava.lang.String;" (into-array String command))
                                     (.setEnvironment env)
@@ -292,9 +424,11 @@
 
     (defn- make-view ^TerminalView [workspace]
       (let [cwd (.getCanonicalPath ^File (workspace/project-directory workspace))
-            cmd (command (read-settings))
+            settings (read-settings)
+            shell (current-shell settings)
+            cmd (command shell (:startup-command settings))
             view (TerminalView. (reify TerminalFactory
-                                  (open [_ columns rows] (pty-terminal cwd cmd columns rows))))]
+                                  (open [_ columns rows] (pty-terminal cwd cmd (:env shell) columns rows))))]
         (.setFont view (Font/font (if windows? "Consolas" "Monospaced") 13.0))
         (.add (.getLinkMatchers view)
               (TerminalLinkMatcher.
@@ -341,6 +475,20 @@
         (.setContent tab view)
         (Platform/runLater #(.requestFocus view))))
 
+    (defn- offer-restart!
+      "After a settings change: a running terminal restarts if the user agrees."
+      [workspace ^Tab tab ^String what]
+      (when-not (dead? tab)
+        (let [restart (doto (javafx.scene.control.Alert. javafx.scene.control.Alert$AlertType/CONFIRMATION
+                                                          (str "Restart the terminal now to use " what "?")
+                                                          (into-array ButtonType [ButtonType/YES ButtonType/NO]))
+                        (.setTitle "Terminal Settings")
+                        (.setHeaderText nil)
+                        (.initOwner (ui/main-stage)))]
+          (.addAll (.getStylesheets (.getDialogPane restart)) (.getStylesheets (ui/main-scene)))
+          (when (= ButtonType/YES (.orElse (.showAndWait restart) ButtonType/NO))
+            (start! workspace tab)))))
+
     (defn- show-settings! [workspace ^Tab tab]
       (let [current (read-settings)
             dialog (doto (TextInputDialog. (or (:startup-command current) ""))
@@ -353,20 +501,34 @@
         (let [result (.showAndWait dialog)]
           (when (.isPresent result)
             (write-settings! (assoc current :startup-command (string/trim (.get result))))
-            (when-not (dead? tab)
-              (let [restart (doto (javafx.scene.control.Alert. javafx.scene.control.Alert$AlertType/CONFIRMATION
-                                                                "Restart the terminal now to use the new startup command?"
-                                                                (into-array ButtonType [ButtonType/YES ButtonType/NO]))
-                              (.setTitle "Terminal Settings")
-                              (.setHeaderText nil)
-                              (.initOwner (ui/main-stage)))]
-                (.addAll (.getStylesheets (.getDialogPane restart)) (.getStylesheets (ui/main-scene)))
-                (when (= ButtonType/YES (.orElse (.showAndWait restart) ButtonType/NO))
-                  (start! workspace tab))))))))
+            (offer-restart! workspace tab "the new startup command")))))
 
     (defn- menu-item ^MenuItem [^String text f]
       (doto (MenuItem. text)
         (.setOnAction (reify EventHandler (handle [_ _] (f))))))
+
+    (defn- pick-shell! [workspace ^Tab tab {:keys [id name]}]
+      (let [settings (read-settings)]
+        (when-not (= id (:id (current-shell settings)))
+          (write-settings! (assoc settings :shell-profile id))
+          (offer-restart! workspace tab name))))
+
+    (defn- refresh-shell-menu!
+      "Fills the Shell submenu: detected shells, then the settings file's :shell."
+      [workspace ^Tab tab ^Menu menu]
+      (let [settings (read-settings)
+            current (:id (current-shell settings))
+            group (ToggleGroup.)
+            profiles (cond-> (shells)
+                       (custom-shell settings) (conj (custom-shell settings)))]
+        (.setAll (.getItems menu)
+                 ^java.util.Collection
+                 (mapv (fn [profile]
+                         (doto (RadioMenuItem. ^String (:name profile))
+                           (.setToggleGroup group)
+                           (.setSelected (= current (:id profile)))
+                           (.setOnAction (reify EventHandler (handle [_ _] (pick-shell! workspace tab profile))))))
+                       profiles))))
 
     ;; The stylesheet added by the previous load, removed on plugin reload.
     (defonce stylesheet-url (atom nil))
@@ -394,11 +556,16 @@
                   (.setContent (Label. "Select this tab to start the terminal.")))]
         ;; Same padding and icon placement as the built-in tool tabs.
         (.add (.getStyleClass tab) "console-tab-base")
-        (.setContextMenu tab (ContextMenu.
-                               (into-array MenuItem
-                                           [(menu-item "Restart Terminal" #(start! workspace tab))
-                                            (SeparatorMenuItem.)
-                                            (menu-item "Terminal Settings..." #(show-settings! workspace tab))])))
+        (let [shell-menu (Menu. "Shell")]
+          (.setContextMenu tab (doto (ContextMenu.
+                                       (into-array MenuItem
+                                                   [(menu-item "Restart Terminal" #(start! workspace tab))
+                                                    shell-menu
+                                                    (SeparatorMenuItem.)
+                                                    (menu-item "Terminal Settings..." #(show-settings! workspace tab))]))
+                                 ;; Rebuilt on each open: the settings file may have changed.
+                                 (.setOnShowing (reify EventHandler
+                                                  (handle [_ _] (refresh-shell-menu! workspace tab shell-menu)))))))
         (.addListener (.selectedProperty tab)
                       (reify ChangeListener
                         (changed [_ _ _ selected]

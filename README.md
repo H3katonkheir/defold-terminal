@@ -40,6 +40,9 @@ Right-click the **Terminal** tab:
   when the terminal starts, and the shell stays open after it exits. Leave it
   empty for a plain shell.
 - **Restart Terminal** starts a fresh shell.
+- **Shell** picks the shell: Windows PowerShell (the default), PowerShell 7,
+  Command Prompt, Git Bash or WSL on Windows; `$SHELL` (the default) or another
+  shell from `/etc/shells` on macOS and Linux. Only installed shells are listed.
 
 Settings are stored per user, for all projects, in `editor-terminal.edn` next
 to Defold's preferences:
@@ -52,8 +55,12 @@ to Defold's preferences:
 
 ```clojure
 {:startup-command "claude"
- ;; Optional: replace the default shell (powershell.exe on Windows, $SHELL elsewhere).
- ;; :shell ["pwsh.exe" "-NoLogo"]
+ ;; Set by the Shell menu: "powershell", "pwsh", "cmd", "git-bash", "wsl",
+ ;; a shell path on macOS and Linux, or "custom" for :shell below.
+ :shell-profile "git-bash"
+ ;; Optional: any other shell, as a command line. Used when :shell-profile is
+ ;; absent or "custom"; the Shell menu lists it as Custom.
+ ;; :shell ["C:/msys64/usr/bin/zsh.exe" "-l"]
  }
 ```
 
