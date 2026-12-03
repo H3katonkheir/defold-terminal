@@ -14,14 +14,18 @@ pane, next to Console, running your shell in the project folder.
 
 ## Install
 
-Add the library to `game.project` under **Project > Dependencies**:
+Add the library to `game.project` under **Project > Dependencies**, pinned to a
+[release](https://github.com/H3katonkheir/defold-terminal/releases):
 
 ```
-https://github.com/H3katonkheir/defold-terminal/archive/refs/heads/main.zip
+https://github.com/H3katonkheir/defold-terminal/archive/refs/tags/v0.1.0.zip
 ```
 
-Then **Project > Fetch Libraries** and restart the editor. The tab shows up in
-the bottom pane. Selecting it starts the shell.
+Or track the latest commit with
+`https://github.com/H3katonkheir/defold-terminal/archive/refs/heads/main.zip`.
+
+Then **Project > Fetch Libraries**. The **Terminal** tab appears in the bottom
+pane; selecting it starts the shell.
 
 Requires Defold 1.14.1 or later (Java 25). Tested on Windows x86_64. macOS and
 Linux native libraries are bundled but untested.
