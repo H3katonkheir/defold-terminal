@@ -3,7 +3,7 @@
 A real terminal inside the Defold editor: a **Terminal** tab in the bottom
 pane, next to Console, running your shell in the project folder.
 
-![The Terminal tab in the Defold editor, showing a truecolor gradient and bold, italic, underline and strikethrough text](docs/screenshot.png)
+![The Terminal tab in the Defold editor with two terminals, "Claude Code" and "Windows PowerShell", and + and shell menu buttons; the PowerShell terminal shows a truecolor gradient and bold, italic, underline and strikethrough text](docs/screenshot.png)
 
 - Built on [GhosttyFX](https://github.com/vlaaad/ghosttyfx) (Ghostty's terminal
   emulator as a JavaFX control) and [pty4j](https://github.com/JetBrains/pty4j).
