@@ -93,9 +93,13 @@
                [java.util.regex MatchResult]
                [javafx.application Platform]
                [javafx.beans.value ChangeListener]
+               [javafx.collections ListChangeListener]
                [javafx.event EventHandler]
+               [javafx.geometry Insets Pos Side]
                [javafx.scene Node Scene]
-               [javafx.scene.control ButtonType ContextMenu Label Menu MenuItem RadioMenuItem SeparatorMenuItem Tab TabPane TextInputDialog ToggleGroup]
+               [javafx.scene.control Button ButtonType CheckMenuItem ContextMenu Label Menu MenuItem RadioMenuItem SeparatorMenuItem Tab TabPane TabPane$TabClosingPolicy TextInputDialog ToggleGroup Tooltip]
+               [javafx.scene.layout HBox Region StackPane]
+               [javafx.scene.shape SVGPath]
                [javafx.scene.input MouseButton MouseEvent]
                [javafx.scene.text Font]))
 
@@ -169,7 +173,7 @@
       "True when WSL has a Linux distribution installed. wsl.exe exists without one."
       [^File wsl]
       (try
-        (let [p (.start (doto (ProcessBuilder. ^java.util.List [(.getPath wsl) "--list" "--quiet"])
+        (let [p (.start (doto (ProcessBuilder. ^"[Ljava.lang.String;" (into-array String [(.getPath wsl) "--list" "--quiet"]))
                           (.redirectErrorStream true)))]
           (.close (.getOutputStream p))
           (if (.waitFor p 5 TimeUnit/SECONDS)
@@ -422,11 +426,15 @@
 
     ;; region tab
 
-    (defn- make-view ^TerminalView [workspace]
+    ;; The Terminal tab holds an inner TabPane with one tab per terminal. Each
+    ;; inner tab's user data is {:shell profile, :startup? bool}: :startup? runs
+    ;; the startup command, given to a terminal opened when no other was open.
+
+    (def terminals-id "editor-terminal-terminals")
+
+    (defn- make-view ^TerminalView [workspace shell startup-command]
       (let [cwd (.getCanonicalPath ^File (workspace/project-directory workspace))
-            settings (read-settings)
-            shell (current-shell settings)
-            cmd (command shell (:startup-command settings))
+            cmd (command shell startup-command)
             view (TerminalView. (reify TerminalFactory
                                   (open [_ columns rows] (pty-terminal cwd cmd (:env shell) columns rows))))]
         (.setFont view (Font/font (if windows? "Consolas" "Monospaced") 13.0))
@@ -445,55 +453,142 @@
         (swap! open-views conj view)
         view))
 
-    (defn- dead? [^Tab tab]
-      (let [content (.getContent tab)]
-        (or (not (instance? TerminalView content))
-            (let [state (.getTerminalState ^TerminalView content)]
-              (or (instance? TerminalState$Closed state)
-                  (instance? TerminalState$Failed state))))))
+    (defn- inner-view ^TerminalView [^Tab inner]
+      (let [content (.getContent inner)]
+        (when (instance? TerminalView content) content)))
 
-    (defn- stop! [^Tab tab]
-      (let [content (.getContent tab)]
-        (when (instance? TerminalView content)
-          (.close ^TerminalView content)
-          (swap! open-views disj content))))
+    (defn- close-view! [^TerminalView view]
+      (when view
+        (swap! open-views disj view)
+        (.close view)))
 
-    (defn- start! [workspace ^Tab tab]
-      (stop! tab)
-      (let [view (make-view workspace)]
+    (defn- live? [^Tab inner]
+      (when-let [view (inner-view inner)]
+        (let [state (.getTerminalState view)]
+          (not (or (instance? TerminalState$Closed state)
+                   (instance? TerminalState$Failed state))))))
+
+    (defn- focus-later! [node]
+      (when (instance? Node node)
+        (Platform/runLater #(.requestFocus ^Node node))))
+
+    ;; Inner tabs show the running program's title (:dynamic-titles, default
+    ;; true) or the shell name. Kept here, not read from the file on each
+    ;; title change: some programs animate their title.
+    (def dynamic-titles? (atom (:dynamic-titles (read-settings) true)))
+
+    (defn- program-title
+      "The title a program set, or nil when it is the shell's own: an exe or
+      folder path, MINGW64:/path or user@host:dir."
+      [title]
+      (let [t (some-> title string/trim)]
+        (when-not (or (string/blank? t)
+                      (re-find #"^(?:[A-Za-z]:[\\/]|[/~\\])" t)
+                      (re-find #"(?i)\.exe$" t)
+                      (re-find #"^(?:MINGW|MSYS|UCRT|CLANG)\w*:" t)
+                      (re-find #"^[^\s@]+@[^\s:]+:" t))
+          t)))
+
+    (defn- show-title!
+      "Sets the inner tab's text and tooltip from its shell and the last title."
+      [^Tab inner]
+      (let [shell-name (:name (:shell (.getUserData inner)))
+            title (get (.getProperties inner) ::title)
+            tooltip-text (if (string/blank? title) shell-name (str shell-name ": " title))]
+        (.setText inner (or (when @dynamic-titles? (program-title title)) shell-name))
+        (if-let [tooltip (.getTooltip inner)]
+          (.setText tooltip tooltip-text)
+          (.setTooltip inner (Tooltip. tooltip-text)))))
+
+    (defn- start-inner!
+      "Starts the inner tab's terminal, replacing (and stopping) the one it had."
+      [workspace ^Tab inner]
+      (let [{:keys [shell startup?]} (.getUserData inner)
+            old (inner-view inner)
+            view (make-view workspace shell (when startup? (:startup-command (read-settings))))
+            current? #(identical? view (.getContent inner))]
         (.addListener (.terminalStateProperty view)
                       (reify ChangeListener
                         (changed [_ _ _ state]
-                          (when (instance? TerminalState$Failed state)
-                            (let [^Exception e (.error ^TerminalState$Failed state)]
-                              (.printStackTrace e)
-                              (Platform/runLater
-                                #(when (identical? view (.getContent tab))
+                          (Platform/runLater
+                            #(when (current?)
+                               (cond
+                                 ;; The shell exited: close its tab, like VSCode.
+                                 (instance? TerminalState$Closed state)
+                                 (do (swap! open-views disj view)
+                                     (some-> (.getTabPane inner) .getTabs (.remove inner)))
+
+                                 (instance? TerminalState$Failed state)
+                                 (let [^Exception e (.error ^TerminalState$Failed state)]
+                                   (.printStackTrace e)
                                    (swap! open-views disj view)
-                                   (.setContent tab (doto (Label. (str "Terminal failed: " e "\nSelect the tab again or right-click it to restart."))
-                                                      (.setWrapText true))))))))))
-        (.setContent tab view)
-        (Platform/runLater #(.requestFocus view))))
+                                   (.setContent inner (doto (Label. (str "Terminal failed: " e "\nRight-click this tab to restart."))
+                                                        (.setWrapText true))))))))))
+        (.addListener (.titleProperty view)
+                      (reify ChangeListener
+                        (changed [_ _ _ title]
+                          (Platform/runLater
+                            #(when (current?)
+                               (.put (.getProperties inner) ::title title)
+                               (show-title! inner))))))
+        (.remove (.getProperties inner) ::title)
+        (show-title! inner)
+        ;; New view first, so the old view's Closed event does not close the tab.
+        (.setContent inner view)
+        (close-view! old)
+        (when (.isSelected inner)
+          (focus-later! view))))
+
+    (defn- close-inner! [^Tab inner]
+      (close-view! (inner-view inner))
+      (some-> (.getTabPane inner) .getTabs (.remove inner)))
+
+    (defn- menu-item ^MenuItem [^String text f]
+      (doto (MenuItem. text)
+        (.setOnAction (reify EventHandler (handle [_ _] (f))))))
+
+    (defn- add-terminal!
+      "Opens a terminal running shell (default: the default shell) in a new inner tab."
+      ([workspace ^TabPane terminals]
+       (add-terminal! workspace terminals (current-shell (read-settings))))
+      ([workspace ^TabPane terminals shell]
+       (let [inner (doto (Tab. ^String (:name shell))
+                     (.setUserData {:shell shell :startup? (.isEmpty (.getTabs terminals))}))]
+         (.setOnClosed inner (reify EventHandler (handle [_ _] (close-view! (inner-view inner)))))
+         (.setContextMenu inner (ContextMenu.
+                                  (into-array MenuItem
+                                              [(menu-item "Restart" #(start-inner! workspace inner))
+                                               (menu-item "Close" #(close-inner! inner))])))
+         (.add (.getTabs terminals) inner)
+         (.select (.getSelectionModel terminals) inner)
+         (start-inner! workspace inner)
+         inner)))
+
+    (defn- terminals ^TabPane [^Tab tab]
+      (let [data (.getUserData tab)]
+        (when (instance? TabPane data) data)))
 
     (defn- offer-restart!
-      "After a settings change: a running terminal restarts if the user agrees."
-      [workspace ^Tab tab ^String what]
-      (when-not (dead? tab)
-        (let [restart (doto (javafx.scene.control.Alert. javafx.scene.control.Alert$AlertType/CONFIRMATION
-                                                          (str "Restart the terminal now to use " what "?")
-                                                          (into-array ButtonType [ButtonType/YES ButtonType/NO]))
-                        (.setTitle "Terminal Settings")
-                        (.setHeaderText nil)
-                        (.initOwner (ui/main-stage)))]
-          (.addAll (.getStylesheets (.getDialogPane restart)) (.getStylesheets (ui/main-scene)))
-          (when (= ButtonType/YES (.orElse (.showAndWait restart) ButtonType/NO))
-            (start! workspace tab)))))
+      "After a startup command change: offers to restart the terminal that runs it."
+      [workspace ^Tab tab]
+      (when-let [inner (some #(when (:startup? (.getUserData ^Tab %)) %)
+                             (some-> (terminals tab) .getTabs))]
+        (when (live? inner)
+          (let [restart (doto (javafx.scene.control.Alert. javafx.scene.control.Alert$AlertType/CONFIRMATION
+                                                            (str "Restart the \"" (.getText ^Tab inner) "\" terminal now to use the new startup command?")
+                                                            (into-array ButtonType [ButtonType/YES ButtonType/NO]))
+                          (.setTitle "Terminal Settings")
+                          (.setHeaderText nil)
+                          (.initOwner (ui/main-stage)))]
+            (.addAll (.getStylesheets (.getDialogPane restart)) (.getStylesheets (ui/main-scene)))
+            (when (= ButtonType/YES (.orElse (.showAndWait restart) ButtonType/NO))
+              (start-inner! workspace inner))))))
 
     (defn- show-settings! [workspace ^Tab tab]
       (let [current (read-settings)
             dialog (doto (TextInputDialog. (or (:startup-command current) ""))
                      (.setTitle "Terminal Settings")
-                     (.setHeaderText "Startup command, run in the terminal's shell when it starts.\nLeave empty to start a plain shell. Applies on the next (re)start.")
+                     (.setHeaderText "Startup command, run in the first terminal's shell when it starts.\nLeave empty to start a plain shell. Applies on the next (re)start.")
                      (.setContentText "Startup command:")
                      (.initOwner (ui/main-stage)))]
         (.addAll (.getStylesheets (.getDialogPane dialog)) (.getStylesheets (ui/main-scene)))
@@ -501,78 +596,196 @@
         (let [result (.showAndWait dialog)]
           (when (.isPresent result)
             (write-settings! (assoc current :startup-command (string/trim (.get result))))
-            (offer-restart! workspace tab "the new startup command")))))
+            (offer-restart! workspace tab)))))
 
-    (defn- menu-item ^MenuItem [^String text f]
-      (doto (MenuItem. text)
-        (.setOnAction (reify EventHandler (handle [_ _] (f))))))
+    (defn- shell-profiles
+      "Detected shells, then the settings file's :shell."
+      [settings]
+      (cond-> (shells)
+        (custom-shell settings) (conj (custom-shell settings))))
 
-    (defn- pick-shell! [workspace ^Tab tab {:keys [id name]}]
-      (let [settings (read-settings)]
-        (when-not (= id (:id (current-shell settings)))
-          (write-settings! (assoc settings :shell-profile id))
-          (offer-restart! workspace tab name))))
-
-    (defn- refresh-shell-menu!
-      "Fills the Shell submenu: detected shells, then the settings file's :shell."
-      [workspace ^Tab tab ^Menu menu]
+    (defn- default-shell-menu
+      "Radio items that set the default shell for new terminals."
+      ^Menu []
       (let [settings (read-settings)
             current (:id (current-shell settings))
             group (ToggleGroup.)
-            profiles (cond-> (shells)
-                       (custom-shell settings) (conj (custom-shell settings)))]
+            menu (Menu. "Default Shell")]
         (.setAll (.getItems menu)
                  ^java.util.Collection
-                 (mapv (fn [profile]
+                 (mapv (fn [{:keys [id] :as profile}]
                          (doto (RadioMenuItem. ^String (:name profile))
                            (.setToggleGroup group)
-                           (.setSelected (= current (:id profile)))
-                           (.setOnAction (reify EventHandler (handle [_ _] (pick-shell! workspace tab profile))))))
-                       profiles))))
+                           (.setSelected (= current id))
+                           (.setOnAction (reify EventHandler
+                                           (handle [_ _]
+                                             (write-settings! (assoc (read-settings) :shell-profile id)))))))
+                       (shell-profiles settings)))
+        menu))
+
+    (defn- new-terminal-items
+      "A New <shell> item per shell, then the Default Shell submenu."
+      [workspace ^TabPane terminals]
+      (conj (mapv (fn [profile]
+                    (menu-item (str "New " (:name profile)) #(add-terminal! workspace terminals profile)))
+                  (shell-profiles (read-settings)))
+            (SeparatorMenuItem.)
+            (default-shell-menu)))
+
+    (defn- icon-button
+      "A flat button showing an SVG path drawn in a 12x12 box."
+      ^Button [^String svg ^String tooltip f]
+      (let [icon (doto (SVGPath.) (.setContent svg))
+            button (doto (Button.)
+                     (.setGraphic icon)
+                     (.setTooltip (Tooltip. tooltip))
+                     (.setFocusTraversable false)
+                     (.setOnAction (reify EventHandler (handle [_ _] (f)))))]
+        (.add (.getStyleClass icon) "editor-terminal-icon")
+        (.add (.getStyleClass button) "editor-terminal-button")
+        button))
+
+    (defn- terminals-pane
+      "The Terminal tab's content: the inner tabs, with + (new terminal with the
+      default shell) and a shell menu button at the right of the tab strip."
+      [workspace]
+      (let [terminals (doto (TabPane.)
+                        (.setId terminals-id)
+                        (.setTabClosingPolicy TabPane$TabClosingPolicy/ALL_TABS))
+            placeholder (doto (Label. "No terminals open. Click + to start one.")
+                          (.setMouseTransparent true))
+            shell-menu (ContextMenu.)
+            add-button (icon-button "M5 0h2v5h5v2H7v5H5V7H0V5h5z" "New Terminal"
+                                    #(add-terminal! workspace terminals))
+            menu-button (icon-button "M0 3.5 1.4 2 6 6.6 10.6 2 12 3.5 6 9.5z" "New Terminal With..." (fn []))
+            buttons (doto (HBox. 2.0 ^"[Ljavafx.scene.Node;" (into-array Node [add-button menu-button]))
+                      (.setAlignment Pos/CENTER)
+                      (.setPickOnBounds false)
+                      (.setMinHeight 28.0)
+                      (.setMaxWidth Region/USE_PREF_SIZE)
+                      (.setMaxHeight Region/USE_PREF_SIZE))
+            ;; Same height as the tab strip, so the buttons line up with the
+            ;; tabs. The strip exists only once the TabPane has been laid out.
+            fit! (fn [^double height]
+                   (.setPrefHeight buttons height)
+                   (some-> (.getParent buttons) .requestLayout))
+            watching? (atom false)
+            match-header! (fn []
+                            (when-not @watching?
+                              (when-let [^Region header (.lookup terminals ".tab-header-area")]
+                                (reset! watching? true)
+                                (fit! (.getHeight header))
+                                (.addListener (.heightProperty header)
+                                              (reify ChangeListener
+                                                (changed [_ _ _ height]
+                                                  (Platform/runLater #(fit! height))))))))]
+        ;; Rebuilt on each open: the settings file may have changed.
+        (.setOnAction menu-button (reify EventHandler
+                                    (handle [_ _]
+                                      (.setAll (.getItems shell-menu)
+                                               ^java.util.Collection (new-terminal-items workspace terminals))
+                                      (.show shell-menu menu-button Side/BOTTOM 0.0 0.0))))
+        (.addListener (.heightProperty terminals)
+                      (reify ChangeListener
+                        (changed [_ _ _ _] (Platform/runLater match-header!))))
+        (.addListener (.getTabs terminals)
+                      (reify ListChangeListener
+                        (onChanged [_ _]
+                          (.setVisible placeholder (.isEmpty (.getTabs terminals)))
+                          (Platform/runLater match-header!))))
+        (.addListener (.selectedItemProperty (.getSelectionModel terminals))
+                      (reify ChangeListener
+                        (changed [_ _ _ inner]
+                          (some-> ^Tab inner .getContent focus-later!))))
+        (StackPane/setAlignment buttons Pos/TOP_RIGHT)
+        (StackPane/setMargin buttons (Insets. 0.0 6.0 0.0 0.0))
+        {:terminals terminals
+         :node (StackPane. (into-array Node [terminals placeholder buttons]))}))
+
+    (defn- stop-all! [^Tab tab]
+      ;; Content of a tab added by a version with a single terminal.
+      (close-view! (let [c (.getContent tab)] (when (instance? TerminalView c) c)))
+      (doseq [inner (vec (some-> (terminals tab) .getTabs))]
+        (close-inner! inner)))
 
     ;; The stylesheet added by the previous load, removed on plugin reload.
     (defonce stylesheet-url (atom nil))
 
     (defn- install-stylesheet! [^Scene scene icons]
-      (when (= 2 (count icons))
-        (let [css (str "#tool-tabs #" tab-id " { -fx-background-image: url(\"" (icons "grey") "\"); }\n"
-                       "#tool-tabs #" tab-id ":selected, #tool-tabs #" tab-id ":hover { -fx-background-image: url(\"" (icons "white") "\"); }\n")
-              url (str "data:text/css;base64,"
-                       (.encodeToString (java.util.Base64/getEncoder) (.getBytes css "UTF-8")))
-              sheets (.getStylesheets scene)]
-          (some->> @stylesheet-url (.remove sheets))
-          (.add sheets url)
-          (reset! stylesheet-url url))))
+      (let [css (str (when (= 2 (count icons))
+                       (str "#tool-tabs #" tab-id " { -fx-background-image: url(\"" (icons "grey") "\"); }\n"
+                            "#tool-tabs #" tab-id ":selected, #tool-tabs #" tab-id ":hover { -fx-background-image: url(\"" (icons "white") "\"); }\n"))
+                     ;; Room for the buttons right of the inner tabs.
+                     "#" terminals-id " > .tab-header-area { -fx-padding: 0 64 0 0; }\n"
+                     ;; Long program titles end in "..." instead of filling the strip.
+                     "#" terminals-id " .tab .tab-label { -fx-max-width: 260; }\n"
+                     ;; Flat, like the tab close buttons. .button doubled to beat the editor's own .button rules.
+                     ".button.editor-terminal-button { -fx-background-color: transparent; -fx-background-insets: 0; -fx-background-radius: 3;"
+                     " -fx-border-color: transparent; -fx-padding: 0; -fx-min-width: 24; -fx-pref-width: 24; -fx-max-width: 24;"
+                     " -fx-min-height: 24; -fx-pref-height: 24; -fx-max-height: 24; }\n"
+                     ".button.editor-terminal-button:hover { -fx-background-color: rgba(255, 255, 255, 0.08); }\n"
+                     ".button.editor-terminal-button:pressed { -fx-background-color: rgba(255, 255, 255, 0.14); }\n"
+                     ".editor-terminal-button .editor-terminal-icon { -fx-fill: #a2acb6; }\n"
+                     ".editor-terminal-button:hover .editor-terminal-icon { -fx-fill: #ffffff; }\n")
+            url (str "data:text/css;base64,"
+                     (.encodeToString (java.util.Base64/getEncoder) (.getBytes css "UTF-8")))
+            sheets (.getStylesheets scene)]
+        (some->> @stylesheet-url (.remove sheets))
+        (.add sheets url)
+        (reset! stylesheet-url url)))
 
     (defn- install-tab! [workspace ^TabPane tool-tabs icons]
-      ;; Plugin reload: drop the tab left by the previous version.
-      (doseq [^Tab old (filterv #(= tab-id (.getId ^Tab %)) (.getTabs tool-tabs))]
-        (stop! old)
-        (.remove (.getTabs tool-tabs) old))
+      ;; Plugin reload: drop the tab left by the previous version, and select
+      ;; the new one if the old one was selected.
+      (let [olds (filterv #(= tab-id (.getId ^Tab %)) (.getTabs tool-tabs))
+            reselect? (some #(.isSelected ^Tab %) olds)]
+        (doseq [^Tab old olds]
+          (stop-all! old)
+          (.remove (.getTabs tool-tabs) old))
+        (when reselect?
+          (Platform/runLater
+            #(some->> (.getTabs tool-tabs) (some (fn [^Tab t] (when (= tab-id (.getId t)) t)))
+                      (.select (.getSelectionModel tool-tabs))))))
       (install-stylesheet! (.getScene tool-tabs) icons)
-      (let [tab (doto (Tab. "Terminal")
+      (let [{:keys [^TabPane terminals node]} (terminals-pane workspace)
+            tab (doto (Tab. "Terminal")
                   (.setId tab-id)
                   (.setClosable false)
-                  (.setContent (Label. "Select this tab to start the terminal.")))]
+                  (.setUserData terminals)
+                  (.setContent node))
+            selected-inner #(.getSelectedItem (.getSelectionModel terminals))
+            new-menu (Menu. "New Terminal With")
+            titles-item (doto (CheckMenuItem. "Show Program Titles")
+                          (.setSelected @dynamic-titles?))]
+        (.setOnAction titles-item (reify EventHandler
+                                    (handle [_ _]
+                                      (reset! dynamic-titles? (.isSelected titles-item))
+                                      (write-settings! (assoc (read-settings) :dynamic-titles @dynamic-titles?))
+                                      (run! show-title! (.getTabs terminals)))))
         ;; Same padding and icon placement as the built-in tool tabs.
         (.add (.getStyleClass tab) "console-tab-base")
-        (let [shell-menu (Menu. "Shell")]
-          (.setContextMenu tab (doto (ContextMenu.
-                                       (into-array MenuItem
-                                                   [(menu-item "Restart Terminal" #(start! workspace tab))
-                                                    shell-menu
-                                                    (SeparatorMenuItem.)
-                                                    (menu-item "Terminal Settings..." #(show-settings! workspace tab))]))
-                                 ;; Rebuilt on each open: the settings file may have changed.
-                                 (.setOnShowing (reify EventHandler
-                                                  (handle [_ _] (refresh-shell-menu! workspace tab shell-menu)))))))
+        (.setContextMenu tab (doto (ContextMenu.
+                                     (into-array MenuItem
+                                                 [(menu-item "New Terminal" #(add-terminal! workspace terminals))
+                                                  new-menu
+                                                  (menu-item "Restart Terminal" #(if-let [inner (selected-inner)]
+                                                                                   (start-inner! workspace inner)
+                                                                                   (add-terminal! workspace terminals)))
+                                                  (SeparatorMenuItem.)
+                                                  titles-item
+                                                  (menu-item "Terminal Settings..." #(show-settings! workspace tab))]))
+                               ;; Rebuilt on each open: the settings file may have changed.
+                               (.setOnShowing (reify EventHandler
+                                                (handle [_ _]
+                                                  (.setAll (.getItems new-menu)
+                                                           ^java.util.Collection (new-terminal-items workspace terminals)))))))
         (.addListener (.selectedProperty tab)
                       (reify ChangeListener
                         (changed [_ _ _ selected]
                           (when selected
-                            (if (dead? tab)
-                              (start! workspace tab)
-                              (Platform/runLater #(.requestFocus ^Node (.getContent tab))))))))
+                            (if (.isEmpty (.getTabs terminals))
+                              (add-terminal! workspace terminals)
+                              (some-> ^Tab (selected-inner) .getContent focus-later!))))))
         (.add (.getTabs tool-tabs) tab)))
 
     (defn install!
