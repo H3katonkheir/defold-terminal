@@ -1,0 +1,5 @@
+[project]
+title = Defold Terminal
+
+[library]
+include_dirs = editor_terminal
